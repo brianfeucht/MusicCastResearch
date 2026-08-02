@@ -1,0 +1,21 @@
+{
+  "response_code": 0,
+  "model_name": "RX-V6A",
+  "destination": "U",
+  "device_id": "<redacted>",
+  "system_id": "<redacted>",
+  "system_version": 1.77,
+  "api_version": 2.17,
+  "netmodule_generation": 2,
+  "netmodule_version": "2303    ",
+  "netmodule_checksum": "12F328EF",
+  "serial_number": "<redacted>",
+  "category_code": 1,
+  "operation_mode": "normal",
+  "update_error_code": "00000000",
+  "net_module_num": 1,
+  "update_data_type": 0,
+  "analytics_info": {
+    "uuid": "<redacted>"
+  }
+}

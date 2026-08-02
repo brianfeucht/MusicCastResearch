@@ -1,0 +1,12 @@
+{
+  "captured_utc": "2026-08-02T16:08:35+00:00",
+  "receiver_model": "RX-V6A",
+  "receiver_firmware": 1.77,
+  "receiver_input": "hdmi1",
+  "server_zone": "main",
+  "packets": 840,
+  "header_bytes_per_packet": 136,
+  "ciphertext_payload_bytes": 80688,
+  "payload_entropy_bits_per_byte": 7.9979,
+  "plaintext": "pure 1 kHz sine, 48 kHz, stereo, 0.5 amplitude (see plaintext-sine_1khz.wav)"
+}
