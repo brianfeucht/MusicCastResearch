@@ -310,6 +310,29 @@ keeps a retransmit table (`dist_datmgr_rx_retrans.c`).
 - AES is statically linked (its S-box is in `vx79`). `vx79` imports no ciphers
   from OpenSSL, which is why nothing cipher-related shows in its dynamic symbols.
 
+**Header fields, flags and fragments** (`bfb94`/`bf200`; checked on both captures):
+
+| Offset | Field |
+|---|---|
+| `0x04` u16 | total packet length |
+| `0x0C` u32 | flags: `0x01000000` encrypted, `0x40000000` first fragment, `0x80000000` last fragment (captures show `0xC1…`: a whole block, encrypted) |
+| `0x38` u16 | payload length (bytes after the 120-byte header) |
+| `0x3C` u16 | samples in the block (1024) |
+| `0x3E` u8 | data type: `1` raw PCM, `2` WavPack, `3` / `131` non-audio |
+
+- **Fragments.** A block bigger than one datagram (1,400-byte limit) is sent as
+  several fragments. Each is encrypted separately (same seed, own IV and padding).
+  The receiver decrypts each one and joins the plaintexts from first-fragment to
+  last-fragment. Neither capture contained split blocks, so this comes from the
+  code; `link_decrypt.py` is tested on synthetic fragments built from real blocks.
+- **Plain packets.** Only audio (types 1 and 2) is encrypted. Type `131` (track
+  metadata, sequence `0xFFFF`) and type `3` (non-audio) are sent with the
+  encrypted flag clear, and the receiver uses the payload as plaintext when it is
+  clear. The sender has no setting to skip encryption for audio. If encryption
+  fails it sends the plaintext but still sets the flag, so receivers drop it.
+- **PCM vs WavPack.** YXC `link_audio_quality` (`compressed` / `uncompressed`)
+  chooses WavPack or raw 16-bit stereo PCM. Both are encrypted.
+
 **Consequence:** the seed travels in the clear in every packet and the secret is
 a constant shared by every device. Any host that can see the UDP stream can
 decrypt it passively; no handshake or per-device key is involved.

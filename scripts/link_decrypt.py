@@ -3,7 +3,18 @@
 
 Each MCST audio packet carries, after a 120-byte header:
 
-    seed[16] || IV[16] || AES-128-CBC(key, PKCS#7(WavPack block))
+    seed[16] || IV[16] || AES-128-CBC(key, PKCS#7(fragment))
+
+Header fields used (big-endian):
+  0x0C  u32 flags: 0x01000000 encrypted, 0x40000000 first fragment,
+        0x80000000 last fragment (vx79 bfb94/bf200)
+  0x38  u16 payload length (bytes after the header)
+  0x3E  u8  data type: 1 = raw PCM, 2 = WavPack, 3 / 131 = non-audio (sent plain)
+
+A block too big for one datagram is split. Each fragment is encrypted on its own
+(same seed, its own IV and padding). Fragments are decrypted and joined from the
+first-fragment flag to the last-fragment flag. A packet with the encrypted flag
+clear is taken as plaintext, as the receiver does.
 
 where `key = link_key(seed, SECRET)` (see `mc_crypto.py` and
 `docs/protocol-notes.md`). The seed is per session and sent in the clear, so
@@ -16,7 +27,10 @@ Input: the `ciphertext-mcst.jsonl` format written by `capture_reference.py`
 `capture.sh`); UDP payloads starting with `MCST` are used. Identical consecutive
 packets (the 2x redundancy) are dropped.
 
-Output: the decrypted WavPack blocks concatenated into a `.wv` file. Decode it
+Output: the decrypted WavPack blocks concatenated into a `.wv` file. Raw PCM
+blocks (type 1, YXC link_audio_quality "uncompressed") go to `<output>.pcm`:
+16-bit little-endian stereo, sample rate not carried in the packet (48 kHz seen).
+Decode the `.wv`
 with `wvunpack out.wv` (WavPack tools) or `ffmpeg -i out.wv out.wav`. The
 embedded RIFF header reports a length of 0, so wvunpack warns about "extra
 samples". This is harmless.
@@ -45,6 +59,10 @@ from mc_crypto import (  # noqa: E402
 )
 
 MCST_HEADER_LEN = 0x78  # 120: the 16-byte seed starts here, then IV, then ciphertext
+FLAG_ENCRYPTED = 0x01000000
+FLAG_FIRST = 0x40000000
+FLAG_LAST = 0x80000000
+TYPE_PCM, TYPE_WAVPACK = 1, 2
 
 
 def read_jsonl(path: Path) -> list[bytes]:
@@ -115,37 +133,78 @@ def main() -> int:
     stats: Counter[str] = Counter()
     keys: dict[bytes, bytes] = {}
     out = bytearray()
+    pcm = bytearray()
+    pending: bytearray | None = None  # fragments of the block being reassembled
     prev = None
     for pkt in packets:
         if pkt == prev:
             stats["duplicate"] += 1
             continue
         prev = pkt
-        body = pkt[MCST_HEADER_LEN:]
-        ct = body[32:]
-        if pkt[:4] != b"MCST" or len(ct) < 16 or len(ct) % 16:
-            stats["not audio / wrong size"] += 1
+        if pkt[:4] != b"MCST" or len(pkt) < MCST_HEADER_LEN:
+            stats["not MCST"] += 1
             continue
-        seed, iv = body[:16], body[16:32]
-        key = keys.get(seed)
-        if key is None:
-            key = keys[seed] = link_key(seed, secret)
-        plain = pkcs7_unpad(aes128_cbc_decrypt(key, iv, ct))
-        if plain is None:
-            stats["bad padding"] += 1
+        flags = int.from_bytes(pkt[0x0C:0x10], "big")
+        plen = int.from_bytes(pkt[0x38:0x3A], "big")
+        dtype = pkt[0x3E]
+        body = pkt[MCST_HEADER_LEN : MCST_HEADER_LEN + plen]
+        if len(body) != plen:
+            stats["truncated packet"] += 1
             continue
-        if plain[:4] != b"wvpk":
-            stats["decrypted, not WavPack"] += 1
+
+        if flags & FLAG_ENCRYPTED:
+            ct = body[32:]
+            if len(ct) < 16 or len(ct) % 16:
+                stats["bad ciphertext size"] += 1
+                continue
+            seed, iv = body[:16], body[16:32]
+            key = keys.get(seed)
+            if key is None:
+                key = keys[seed] = link_key(seed, secret)
+            frag = pkcs7_unpad(aes128_cbc_decrypt(key, iv, ct))
+            if frag is None:
+                stats["bad padding"] += 1
+                pending = None  # a lost fragment spoils the whole block
+                continue
+        else:
+            frag = body
+            stats["unencrypted packet"] += 1
+
+        if flags & FLAG_FIRST:
+            if pending is not None:
+                stats["incomplete block dropped"] += 1
+            pending = bytearray()
+        elif pending is None:
+            stats["orphan fragment"] += 1
             continue
-        out += plain
-        stats["ok"] += 1
+        pending += frag
+        if not flags & FLAG_LAST:
+            stats["fragment (joined)"] += 1
+            continue
+        block, pending = bytes(pending), None
+
+        if dtype == TYPE_WAVPACK:
+            if block[:4] != b"wvpk":
+                stats["WavPack type, bad magic"] += 1
+                continue
+            out += block
+            stats["WavPack blocks"] += 1
+        elif dtype == TYPE_PCM:
+            pcm += block
+            stats["PCM blocks"] += 1
+        else:
+            stats[f"non-audio type {dtype}"] += 1
 
     args.output.write_bytes(out)
     print(f"packets: {len(packets)}  sessions (distinct seeds): {len(keys)}")
     for k, v in stats.most_common():
         print(f"  {k}: {v}")
     print(f"wrote {len(out)} bytes of WavPack to {args.output}")
-    return 0 if stats["ok"] else 1
+    if pcm:
+        pcm_path = args.output.with_suffix(".pcm")
+        pcm_path.write_bytes(pcm)
+        print(f"wrote {len(pcm)} bytes of raw PCM (s16le stereo) to {pcm_path}")
+    return 0 if (stats["WavPack blocks"] or stats["PCM blocks"]) else 1
 
 
 if __name__ == "__main__":
