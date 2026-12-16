@@ -21,6 +21,7 @@ Add a row per capture session:
 | 2026-08-01 | RX-V6A | 1.77 (netmodule 2303) | `reference/rx-v6a/` | — | — | — | Control-plane ground truth (YXC responses captured from the live device) |
 | 2026-08-02 | RX-V6A | 1.77 | `reference/link-audio-1khz/` | Link (MCST/UDP) | encrypted | ~230 kbit/s | Known-plaintext (1 kHz sine) ciphertext vector; stream proven encrypted, per-session keystream |
 | 2026-12-16 | RX-V6A | 1.77 | `reference/link-audio-1khz/` | Link (MCST/UDP) | AES-128-CBC → WavPack (hybrid lossy) | — | **Decrypted** (840/840 packets) with the secret from RX-V681 fw 2.86. The vector decodes to **digital silence**, not the tone (see [Link audio encryption](#link-audio-encryption--solved-2026-12-16)) |
+| 2026-12-16 | RX-V6A | 1.80 (netmodule 2415) | — (program audio, not committed) | Link (MCST/UDP) | AES-128-CBC → WavPack (hybrid lossy) | ~170–270 kbit/s | Live captures from a host with **no** YXC server on port 80: group formed and streamed (port-80 fetch not required). All 607 packets decrypted to real audio. Showed the full teardown needs `setServerInfo {"group_id": ""}` |
 
 ## Discovery
 
@@ -158,18 +159,28 @@ the master enter `role: server` with our device as a client:
 
 1. `POST dist/setServerInfo` on the **master** —
    `{"group_id": <32-hex>, "zone": ["main"], "type": "add", "client_list": ["<client-ip>"]}`
-   → the master adds the client and immediately **fetches `GET
-   /YamahaExtendedControl/v1/system/getFeatures` from the client on port 80** to
-   validate it. (Confirms the client must serve YXC on **port 80**.)
+   → the master adds the client and (fw 1.77, with CastBridge answering) **fetches
+   `GET /YamahaExtendedControl/v1/system/getFeatures` from the client on port 80**.
+   **[observed, corrected 2026-12-16]** That fetch is **not required**. On an
+   RX-V6A at fw 1.80, a capture host with **no** HTTP server on port 80 (and TCP 80
+   closed by its firewall) was accepted. The master returned `response_code 0`,
+   listed the client in `getDistributionInfo` (`data_type: "base"`), sent the hello
+   and streamed audio. The scripts no longer assume a YXC responder on the client.
 2. `POST dist/setClientInfo` on the **client** —
    `{"group_id": <same>, "zone": ["main"], "server_ip_address": "<master-ip>"}`.
    Note the parameter is **`server_ip_address`**, not `server_ip` — CastBridge
-   currently logs it under `unrecognised_params`.
+   currently logs it under `unrecognised_params`. This call only informs a real
+   client device or an emulator. A capture-only host can skip it (the master never
+   checks it), so the scripts no longer send it.
 3. `GET dist/startDistribution?num=1` on the **master** — **must be a GET with a
    `num` query parameter.** A POST with a JSON body (`{"num": 1}`) returns
    `response_code 4` (invalid parameter); this was the single blocker to forming
    a group programmatically. On success the master transitions to `role: server`.
-   Teardown is `GET dist/stopDistribution?num=<n>` + `setServerInfo type=remove`.
+   Teardown is `GET dist/stopDistribution?num=<n>` + `setServerInfo type=remove`,
+   **then `POST dist/setServerInfo {"group_id": ""}`** [observed 2026-12-16, fw
+   1.80]. Without that last call the master stays `role: server, status: working`
+   with an empty client list. The empty `group_id` dissolves the group and returns
+   it to `role: none` with `group_id` all zeros, keeping the group name.
 
 **[observed]** The master **does not call `setDistributionInfo` on the client** —
 it never negotiates an audio port. Instead it streams the Link session to a
