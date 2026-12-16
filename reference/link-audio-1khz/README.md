@@ -1,5 +1,20 @@
 # Known-plaintext ciphertext vector — MusicCast Link audio
 
+> **Update 2026-12-16: decrypted, and it is silence.** `scripts/link_decrypt.py`
+> decrypts all 840 packets with valid padding from one session seed. The plaintext
+> is WavPack (48 kHz, 16-bit stereo, hybrid lossy), and it decodes to **digital
+> silence**: every sample is zero, and 839 of 840 blocks are the same 70-byte
+> silent frame. The 1 kHz tone was not reaching Link when this was captured. The
+> vector still validates the decryption, but not the audio path. Re-capture with the
+> tone audibly playing (`capture_reference.py` now warns about silence-sized
+> packets).
+>
+> **Header correction:** the MCST header is **120 bytes**, not 136. Bytes
+> `0x78–0x87` are the session seed (constant across this capture), `0x88–0x97`
+> are the per-packet IV, and the AES-128-CBC ciphertext starts at `0x98`. The
+> `header_bytes_per_packet: 136` and payload entropy in `capture-meta.json` were
+> computed with the old offset and are kept as recorded.
+
 The MusicCast Link audio payload is **encrypted with a per-session keystream**
 (see [`../../docs/protocol-notes.md`](../../docs/protocol-notes.md)). This folder
 is a self-contained validation vector for anyone who later recovers the key or
@@ -18,23 +33,24 @@ HDMI1 input and distributed over Link.
 
 | File | What it is |
 |---|---|
-| `ciphertext-mcst.jsonl` | One JSON object per captured packet: `{"i", "len", "hex"}`. `hex` is the **entire** MCST packet — the 136-byte header **and** the ciphertext payload. |
+| `ciphertext-mcst.jsonl` | One JSON object per captured packet: `{"i", "len", "hex"}`. `hex` is the **entire** MCST packet: 120-byte header, seed, IV and ciphertext. |
 | `plaintext-sine_1khz.wav` | The exact plaintext signal that was playing. |
 | `capture-meta.json` | Receiver model/firmware, input, packet count, payload byte count, measured entropy, timestamp. |
 
 The full packet is kept (not just the payload) because the per-session keystream
 means any nonce / counter / session material needed to decrypt lives in the
-header. The audio payload begins at byte offset **136** of each packet.
+header. The seed starts at byte offset **120** (`0x78`), the ciphertext at **152** (`0x98`).
 
-## How to validate a candidate decryption
+## How to decrypt and check it
 
-1. Read each packet's `hex`, split off the first 136 bytes (header) from the
-   payload.
-2. Apply the recovered decryption to the payloads (using whatever
-   nonce/counter the header supplies).
-3. The decrypted payload should decode, via the (still-to-be-identified) codec,
-   to a **1 kHz sine**. A correct key yields a clean tone; a wrong one yields
-   noise.
+1. Run `scripts/link_decrypt.py --vx79 <vx79> ciphertext-mcst.jsonl -o link.wv`
+   (see the top-level README for getting `vx79`). It splits each packet into
+   header (120 bytes), seed, IV and ciphertext, derives the key from the seed and
+   AES-128-CBC decrypts.
+2. A correct key gives valid PKCS#7 padding and a `wvpk` (WavPack) block for every
+   packet. A wrong key fails the padding check on almost every packet.
+3. Decode with `wvunpack link.wv`. For a good capture the result is a **1 kHz
+   sine**. For this one it is silence (see the update above).
 
 As captured, the payload is statistically indistinguishable from random
 (entropy ≈ 8.0 bits/byte, flat byte histogram, no recurring frame structure) —

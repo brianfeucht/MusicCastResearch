@@ -191,7 +191,7 @@ def capture(receiver: str, client_ip: str, client_mac: bytes, seconds: int,
 def analyze(pkts: list[bytes]) -> dict:
     if not pkts:
         return {"n": 0}
-    payloads = [bytes(p[136:]) for p in pkts]
+    payloads = [bytes(p[0x98:]) for p in pkts]  # ciphertext: after 120-byte header + seed + IV
     blob = b"".join(payloads)
     ent = -sum((c / len(blob)) * math.log2(c / len(blob)) for c in Counter(blob).values())
     xs = struct.unpack(f"<{len(blob) // 2}h", blob[: len(blob) // 2 * 2])
@@ -287,15 +287,15 @@ def main() -> int:
         cross = len(overlap) / min(len(sine["payloads"]), len(sine2["payloads"]))
     if plain:
         print("  PLAIN COMPRESSED CODEC — a stationary tone produced repeating frames.")
-        print("  => decode via the 136-byte header params; codec is crackable.")
+        print("  => unexpected: Link normally encrypts (see docs, 'Link audio encryption').")
     elif cross > 0.3:
         print(f"  Ciphertext repeats across sessions (overlap {cross:.0%}) with a fixed tone")
         print("  => keystream is FIXED, not per-session (reproducible even if encrypted).")
     else:
         print("  Likely ENCRYPTED — a pure tone still yields all-unique, high-entropy")
         print(f"  and no cross-session repetition (overlap {cross:.0%}).")
-        print("  => confirm against a NON-HDMI input (CD/tuner) to see if it's HDCP-specific;")
-        print("     otherwise the key lives in (encrypted) firmware -> hardware flash extraction.")
+        print("  => expected: AES-128-CBC with a fresh IV per packet. Decrypt with")
+        print("     scripts/link_decrypt.py (see docs, 'Link audio encryption').")
     print("=" * 60)
     return 0
 
