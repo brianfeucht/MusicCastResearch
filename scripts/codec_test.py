@@ -24,9 +24,9 @@ Two ways to feed the tone in:
        3. macOS: System Settings > Sound > Output > select the receiver.
        4. Run without --external-source; the script plays the tone via afplay.
 
-Either way, this host must answer YXC on port 80: to accept a client into a group,
-the master fetches `system/getFeatures` from it (see docs/protocol-notes.md). Point
-`--client-ip` at a host that serves a minimal MusicCast/YXC responder there.
+This host does not need to serve YXC: the master forms the group and streams
+without contacting the client over HTTP (observed on RX-V6A fw 1.80, see
+docs/protocol-notes.md).
 
 Then:
   # External source on the Shield's HDMI2:
@@ -55,6 +55,10 @@ import uuid
 import wave
 from collections import Counter
 from pathlib import Path
+
+# scripts/ is not a package; link_probe lives beside us.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from link_probe import teardown  # noqa: E402
 
 TONE_DIR = Path("captures/tones")
 CTRL_PORT = 51300
@@ -168,18 +172,10 @@ def capture(receiver: str, client_ip: str, client_mac: bytes, seconds: int,
     try:
         yxc(receiver, "dist/setServerInfo",
             {"group_id": gid, "zone": [server_zone], "type": "add", "client_list": [client_ip]})
-        yxc(client_ip, "dist/setClientInfo",
-            {"group_id": gid, "zone": ["main"], "server_ip_address": receiver})
         yxc(receiver, "dist/startDistribution?num=1")
         time.sleep(seconds)
     finally:
-        try:
-            yxc(receiver, "dist/stopDistribution?num=9")
-            yxc(receiver, "dist/setServerInfo",
-                {"group_id": gid, "zone": [server_zone], "type": "remove",
-                 "client_list": [client_ip]})
-        except Exception:  # noqa: BLE001
-            pass
+        teardown(receiver, gid, server_zone, client_ip)
         stop.set()
         time.sleep(0.3)
         sel.close()
@@ -258,11 +254,6 @@ def main() -> int:
     tones = gen_tones()
     print(f"test signals ready in {TONE_DIR}/")
 
-    try:
-        yxc("127.0.0.1", "system/getDeviceInfo")
-    except Exception:  # noqa: BLE001
-        print("WARNING: no YXC responder on 127.0.0.1:80 — the master validates a "
-              "client by fetching getFeatures from it, so this host must answer YXC there.")
     try:
         recv_in = yxc(args.receiver, "main/getStatus").get("input")
     except Exception:  # noqa: BLE001

@@ -4,15 +4,18 @@
 This is the reference implementation of the reverse-engineered MusicCast Link
 audio handshake (see docs/protocol-notes.md → Distribution). It:
 
-  1. Forms a group over YXC (no phone app): setServerInfo(add) on the master,
-     setClientInfo on this host, GET startDistribution?num=1 on the master.
+  1. Forms a group over YXC (no phone app): setServerInfo(add) and
+     GET startDistribution?num=1 on the master. No YXC server is needed on this
+     host (observed on RX-V6A fw 1.80, see docs/protocol-notes.md).
   2. Listens on the Link control port (default 51300) for the master's 34-byte
      "hello" (opcode 0x0002) and answers it with the same packet using opcode
      **0x0004** and this host's MAC/IP — the key that makes the master stream.
   3. Captures the MCST-framed audio on the data port (default 51301), de-dupes
      the 2x-redundant packets, and reports rate/size. Optionally writes the raw
      (still MCST-framed) stream to --out for offline analysis.
-  4. Tears the group down cleanly (stopDistribution + setServerInfo remove).
+  4. Tears the group down: stopDistribution, setServerInfo(remove), then
+     setServerInfo with an empty group_id. Without that last call the master
+     stays `role: server, status: working` with an empty client list.
 
 WARNING: this mutates a real receiver's distribution state (and briefly makes it
 a group server). It restores role=none on exit. Only run against hardware you
@@ -113,6 +116,24 @@ class Capture:
                     self.timing += 1
 
 
+def teardown(receiver: str, gid: str, zone: str, client_ip: str) -> list[str]:
+    """Stop distribution and dissolve the group. Every step runs even if an earlier one fails."""
+    errors = []
+    steps = [
+        ("dist/stopDistribution?num=9", None),
+        ("dist/setServerInfo",
+         {"group_id": gid, "zone": [zone], "type": "remove", "client_list": [client_ip]}),
+        # Dissolves the group; returns the master to role "none".
+        ("dist/setServerInfo", {"group_id": ""}),
+    ]
+    for path, body in steps:
+        try:
+            yxc(receiver, path, body)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{path}: {exc}")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--receiver", required=True, help="Master receiver IP")
@@ -133,18 +154,11 @@ def main() -> int:
     try:
         yxc(args.receiver, "dist/setServerInfo",
             {"group_id": gid, "zone": ["main"], "type": "add", "client_list": [args.client_ip]})
-        yxc(args.client_ip, "dist/setClientInfo",
-            {"group_id": gid, "zone": ["main"], "server_ip_address": args.receiver})
         yxc(args.receiver, "dist/startDistribution?num=1")
         time.sleep(args.seconds)
     finally:
-        try:
-            yxc(args.receiver, "dist/stopDistribution?num=9")
-            yxc(args.receiver, "dist/setServerInfo",
-                {"group_id": gid, "zone": ["main"], "type": "remove",
-                 "client_list": [args.client_ip]})
-        except Exception as exc:  # noqa: BLE001
-            print(f"  teardown error: {exc}", file=sys.stderr)
+        for err in teardown(args.receiver, gid, "main", args.client_ip):
+            print(f"  teardown error: {err}", file=sys.stderr)
         cap.stop.set()
         time.sleep(0.4)
         if out:
