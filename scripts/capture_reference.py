@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Capture a known-plaintext ciphertext vector from the MusicCast Link stream.
 
-The Link audio payload is encrypted with a per-session keystream (see
-`docs/protocol-notes.md`). This records the raw MCST packets captured while a
-**pure 1 kHz sine** — a signal we generate ourselves, so it is unambiguous and
-carries no third-party content — plays into the receiver. Anyone who later
-recovers the key/keystream can decrypt these bytes and confirm the result decodes
-back to a clean 1 kHz tone. That makes this a self-contained validation vector.
+The Link audio payload is AES-128-CBC encrypted WavPack (see
+`docs/protocol-notes.md`, "Link audio encryption"). This records the raw MCST
+packets captured while a **pure 1 kHz sine** plays into the receiver. The sine is
+a signal we generate ourselves, so it is unambiguous and carries no third-party
+content. `link_decrypt.py` turns the capture back into audio, which should be a
+clean 1 kHz tone, so this is a self-contained validation vector.
 
-Because the keystream is *per-session*, the vector is only meaningful together
-with everything the receiver sent in the same session: the full packets are saved
-verbatim (136-byte MCST header + ciphertext payload), since the header is where
-any nonce / counter / session material would live.
+The full packets are saved verbatim: a 120-byte MCST header, then the session
+seed, the per-packet IV and the ciphertext.
+
+If most packets are only ~232 bytes, the receiver is distributing **silence**
+(WavPack encodes a silent 1,024-frame block in ~70 bytes). The script warns when
+that happens: check the tone is actually playing on the distributed input.
 
 This plays no audio itself. Drive the tone from any HDMI-distributing input
 (e.g. a Shield playing `captures/tones/sine_1khz.wav` in VLC — generate it with
@@ -39,6 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from codec_test import capture  # noqa: E402
 
 OUT_DIR = Path("reference/link-audio-1khz")
+MCST_HEADER_LEN = 0x78  # 120; then seed[16], IV[16], ciphertext
+CIPHERTEXT_OFFSET = MCST_HEADER_LEN + 32
+SILENCE_PACKET_LEN = 240  # 120 + 32 + a ~70-byte silent WavPack block, padded
 
 
 def yxc(host: str, path: str) -> dict:
@@ -103,14 +108,18 @@ def main() -> int:
     payload_bytes = 0
     with cipher_path.open("w") as f:
         for i, p in enumerate(pkts):
-            payload_bytes += max(0, len(p) - 136)
+            payload_bytes += max(0, len(p) - CIPHERTEXT_OFFSET)
             f.write(json.dumps({"i": i, "len": len(p), "hex": p.hex()}) + "\n")
 
     write_reference_tone(out / "plaintext-sine_1khz.wav")
 
     # Quick sanity numbers so the capture's encryptedness is self-evident.
     from collections import Counter
-    blob = b"".join(bytes(p[136:]) for p in pkts)
+    blob = b"".join(bytes(p[CIPHERTEXT_OFFSET:]) for p in pkts)
+    median_len = sorted(len(p) for p in pkts)[len(pkts) // 2]
+    if median_len <= SILENCE_PACKET_LEN:
+        print(f"WARNING: median packet is {median_len} bytes, which is the size of a WavPack "
+              "SILENCE frame. The tone is probably not reaching Link; check the source and input.")
     ent = -sum((c / len(blob)) * math.log2(c / len(blob)) for c in Counter(blob).values())
 
     meta = {
@@ -120,7 +129,8 @@ def main() -> int:
         "receiver_input": recv_in,
         "server_zone": args.server_zone,
         "packets": len(pkts),
-        "header_bytes_per_packet": 136,
+        "header_bytes_per_packet": MCST_HEADER_LEN,
+        "median_packet_bytes": median_len,
         "ciphertext_payload_bytes": payload_bytes,
         "payload_entropy_bits_per_byte": round(ent, 4),
         "plaintext": "pure 1 kHz sine, 48 kHz, stereo, 0.5 amplitude (see plaintext-sine_1khz.wav)",

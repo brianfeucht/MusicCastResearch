@@ -20,7 +20,8 @@ Add a row per capture session:
 |---|---|---|---|---|---|---|---|
 | 2026-08-01 | RX-V6A | 1.77 (netmodule 2303) | `reference/rx-v6a/` | — | — | — | Control-plane ground truth (YXC responses captured from the live device) |
 | 2026-08-02 | RX-V6A | 1.77 | `reference/link-audio-1khz/` | Link (MCST/UDP) | encrypted | ~230 kbit/s | Known-plaintext (1 kHz sine) ciphertext vector; stream proven encrypted, per-session keystream |
-| 2026-12-16 | RX-V6A | 1.80 (netmodule 2415) | — (program audio, not committed) | Link (MCST/UDP) | encrypted | ~170–270 kbit/s | Live captures from a host with **no** YXC server on port 80: group formed and streamed (port-80 fetch not required). Showed the full teardown needs `setServerInfo {"group_id": ""}` |
+| 2026-12-16 | RX-V6A | 1.77 | `reference/link-audio-1khz/` | Link (MCST/UDP) | AES-128-CBC → WavPack (hybrid lossy) | — | **Decrypted** (840/840 packets) with the secret from RX-V681 fw 2.86. The vector decodes to **digital silence**, not the tone (see [Link audio encryption](#link-audio-encryption--solved-2026-12-16)) |
+| 2026-12-16 | RX-V6A | 1.80 (netmodule 2415) | — (program audio, not committed) | Link (MCST/UDP) | AES-128-CBC → WavPack (hybrid lossy) | ~170–270 kbit/s | Live captures from a host with **no** YXC server on port 80: group formed and streamed (port-80 fetch not required). All 607 packets decrypted to real audio. Showed the full teardown needs `setServerInfo {"group_id": ""}` |
 
 ## Discovery
 
@@ -214,9 +215,18 @@ with an incrementing counter). The MCST header:
                               0001=session/control, 0002=audio data
 ```
 
-`length` (big-endian) is the whole packet length. Audio-data packets carry a
-fixed leading header (~a few dozen bytes: MAC + a per-packet timestamp/counter)
-followed by the compressed audio frame.
+`length` (big-endian) is the whole packet length. **[observed, corrected
+2026-12-16]** The MCST header is **120 bytes (`0x78`)**, not 136. The 16 bytes at
+`0x78` are the per-session key seed, and the encrypted payload follows:
+
+```
+0x00  MCST header (120 bytes: magic, length, type, seq, MACs, timing)
+0x78  seed[16]   per session, constant across a capture, sent in the clear
+0x88  IV[16]     fresh random per packet
+0x98  AES-128-CBC ciphertext of one PKCS#7-padded WavPack block
+```
+
+See [Link audio encryption](#link-audio-encryption--solved-2026-12-16).
 
 **Audio characteristics** (RX-V6A, HDMI1 input): each audio packet is sent
 **twice** (2× redundancy — dedupe on identical consecutive packets). Data-packet
@@ -240,9 +250,11 @@ every packet unique. Result over two capture sessions (466 and 118 packets):
   not a fixed keystream that could be reproduced and XORed away.
 
 So codec identification is blocked on decryption. The per-session keystream means
-the key (or key-agreement) lives in the device; the firmware is encrypted (see
-below), so recovering it points to **hardware flash extraction** off a MusicCast
-device. Scripted end-to-end in
+the key (or key-agreement) lives in the device. *(Superseded 2026-12-16: the
+scheme was recovered from older, decryptable firmware, with no hardware needed. See
+[Link audio encryption](#link-audio-encryption--solved-2026-12-16). The
+"per-session" behaviour is a random seed per session plus a random IV per
+packet.)* Scripted end-to-end in
 [`scripts/codec_test.py`](../scripts/codec_test.py) (`--external-source` lets the
 tone come from any HDMI device, e.g. a Shield in VLC).
 
@@ -271,6 +283,89 @@ it to the non-HDMI path.)
 opens the audio stream — see those files' headers. Raw captures of program
 material are not committed; only the self-generated 1 kHz reference vector is.
 
+### Link audio encryption — solved (2026-12-16)
+
+**Source.** Firmware for the 2016–2017 MusicCast receivers uses an older update
+format that decrypts with published per-model AES keys (unixtract, `keys.ukf`
+collection `YAMAHA_AV`): `R0407-0286.bin` (RX-V681/RX-V781/RX-A760/RX-A860
+Ver.2.86) and `R0432-0287.bin` (RX-V683/RX-A770/RX-A870 Ver.2.87). Inside, the
+network module is ARM Linux 3.2. The MusicCast/Link application is the stripped
+binary `/app/vx79` in the cpio root filesystem, with source paths left in its
+strings (`dist/datmgr/mcast_crypto.c`, `dist/datmgr/dist_datmgr_wavpack_enc.c`, …).
+`scripts/yamaha_fw_unpack.py` unpacks these files. Newer `MID:…/DGT:YES` packages
+(RX-A880 family Ver.2.17, MusicCast BAR 40 Ver.5.11) use a different format with
+no public keys. The RX-V500A's StreamUnlimited module has no Link code at all.
+
+**Sender pipeline** (`dist_datmgr_tx_task.c`): audio FIFO → **WavPack** encode
+(`Lossless` or `Lossy`/hybrid, chosen by link quality; 1,024 frames per block) →
+`mcast_crypto` encrypt (max 1,400 bytes) → MCST packet → UDP. The receive side
+keeps a retransmit table (`dist_datmgr_rx_retrans.c`).
+
+**Encryption** (`mcast_crypto.c`, addresses from RX-V681 fw 2.86):
+
+- **Session setup** (`0xc5698`): read a 16-byte `seed` from `/dev/urandom` and
+  derive the 16-byte key `K = link_key(seed)`.
+- **Per packet** (`0xc56cc`): PKCS#7-pad the WavPack block, read a fresh 16-byte
+  IV from `/dev/urandom`, AES-128-CBC encrypt in place, then prepend `seed ‖ IV`.
+- **`link_key(seed)`** (`0xc5598`): `T = mac(seed, SECRET)`;
+  `V = mac(seed, SECRET, T)`; `K = V[16:32]`. This is an HMAC-DRBG-style chain.
+- **`mac(k, …)`** (`0xc546c`): a nonstandard HMAC-SHA256. The 16-byte key is
+  zero-padded to **32** bytes (not the 64-byte block), and the raw key is hashed
+  again after the inner pad:
+  `SHA256((k‖0¹⁶ ⊕ 0x5c) ‖ SHA256((k‖0¹⁶ ⊕ 0x36) ‖ k ‖ data…))`.
+- **`SECRET`** is a hard-coded 128-byte ASCII string in `vx79` (RX-V681 fw 2.86
+  vaddr `0x297850`). It is **identical** in the 2016 and 2017 firmware, and it
+  decrypts RX-V6A fw 1.77 (2020) traffic, so the scheme was unchanged across at
+  least those generations. It is **not committed** here. The scripts find it in
+  a `vx79` you supply by its SHA-256 (`mc_crypto.LINK_SECRET_SHA256`).
+- AES is statically linked (its S-box is in `vx79`). `vx79` imports no ciphers
+  from OpenSSL, which is why nothing cipher-related shows in its dynamic symbols.
+
+**Header fields, flags and fragments** (`bfb94`/`bf200`; checked on both captures):
+
+| Offset | Field |
+|---|---|
+| `0x04` u16 | total packet length |
+| `0x0C` u32 | flags: `0x01000000` encrypted, `0x40000000` first fragment, `0x80000000` last fragment (captures show `0xC1…`: a whole block, encrypted) |
+| `0x38` u16 | payload length (bytes after the 120-byte header) |
+| `0x3C` u16 | samples in the block (1024) |
+| `0x3E` u8 | data type: `1` raw PCM, `2` WavPack, `3` / `131` non-audio |
+
+- **Fragments.** A block bigger than one datagram (1,400-byte limit) is sent as
+  several fragments. Each is encrypted separately (same seed, own IV and padding).
+  The receiver decrypts each one and joins the plaintexts from first-fragment to
+  last-fragment. Neither capture contained split blocks, so this comes from the
+  code; `link_decrypt.py` is tested on synthetic fragments built from real blocks.
+- **Plain packets.** Only audio (types 1 and 2) is encrypted. Type `131` (track
+  metadata, sequence `0xFFFF`) and type `3` (non-audio) are sent with the
+  encrypted flag clear, and the receiver uses the payload as plaintext when it is
+  clear. The sender has no setting to skip encryption for audio. If encryption
+  fails it sends the plaintext but still sets the flag, so receivers drop it.
+- **PCM vs WavPack.** YXC `link_audio_quality` (`compressed` / `uncompressed`)
+  chooses WavPack or raw 16-bit stereo PCM. Both are encrypted.
+
+**Consequence:** the seed travels in the clear in every packet and the secret is
+a constant shared by every device. Any host that can see the UDP stream can
+decrypt it passively; no handshake or per-device key is involved.
+
+**Verification:** `scripts/link_decrypt.py` on the reference vector gives 840/840
+packets with valid PKCS#7 padding from a single seed. Every plaintext starts with
+the WavPack magic `wvpk`, and `wvunpack` decodes all 840 blocks (48 kHz, 16-bit
+stereo, hybrid lossy) without error. A wrong key would pass the padding check on
+about 1 packet in 256.
+
+**The reference vector is silence.** All 860,160 decoded frames are zero, and 839
+of 840 blocks are the same 70-byte WavPack frame. The 1 kHz tone was not reaching
+Link during that capture, so the vector proves the decryption but not the codec
+path for real audio. Earlier tone captures (792–1016-byte packets at ~230 kbit/s)
+match the size expected for a non-silent WavPack stream. A fresh capture with
+audio actually playing is the next check.
+
+**Also in `vx79`, not yet analysed:** MCTREE, the group/network-tree control
+protocol (UDP 51200; `mctree_crypto.c`, `mctreeCryptoCreateKey`,
+`MUSICCASTMACKEY`, `MUSICCASTAP`), stereo-pair handling (`stpair/`), and the
+retransmit-request protocol.
+
 ### Prior art (checked 2026-08-01)
 
 The **control** side (YXC) is thoroughly public: Yamaha's own API PDFs,
@@ -286,16 +381,16 @@ other JukeBlox-based products exist. Net: the handshake/format findings below
 are at or ahead of the public state of the art; there is no existing
 implementation to copy.
 
-### Audio stream parameters — solved (transport) / blocked (codec)
+### Audio stream parameters — solved (transport, encryption, codec)
 
 The negotiation and transport are understood: `dist/setServerInfo` +
 `dist/setClientInfo` + `GET dist/startDistribution?num=` form the group, and the
 master then opens the audio path over UDP — hello/reply control on **51300**,
 **MCST-framed audio on 51301** (sent 2× for redundancy), timing on **51306** (see
 the handshake and framing sections above). The payload is a compressed **stereo
-stream at ~230 kbit/s that is encrypted with a per-session keystream**, so the
-codec cannot be identified without decryption. That is the one remaining wall,
-and it points at firmware/hardware key recovery rather than more captures.
+stream at ~230 kbit/s**: one WavPack block per packet, AES-128-CBC encrypted under
+a key derived from a per-session seed carried in each packet (see
+[Link audio encryption](#link-audio-encryption--solved-2026-12-16)).
 
 ### How to reproduce a capture
 
@@ -314,6 +409,10 @@ emulator — and restore its distribution state on exit (your hardware only):
    for future decryption validation.
 5. Optional: `sudo ./scripts/capture.sh -i <iface> -r <receiver-ip>` records a
    raw pcap alongside.
+6. Decrypt: `scripts/yamaha_fw_unpack.py --keys keys.ukf R0407-0286.bin -o fw/R0407`
+   (once; about 1.5 min, pure-Python AES), then
+   `scripts/link_decrypt.py --vx79 fw/R0407/part2_2/app/vx79 <capture.jsonl|.pcap> -o out.wv`
+   and `wvunpack out.wv` (or `ffmpeg -i out.wv out.wav`).
 
 **Network conditions:** capture only works on the same L2 subnet as the receiver,
 with no Wi-Fi client isolation and no multicast/IGMP-snooping filtering; wired is

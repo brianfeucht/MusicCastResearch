@@ -18,14 +18,19 @@ and only the protocol findings remain.)
   audio on 51301** (sent twice for redundancy), timing on 51306. A specific
   `0x0004` reply to the master's hello is what unlocks the stream.
 - **Only HDMI/analog inputs distribute** over Link. Network/DLNA sources do not.
-- **The audio payload is encrypted**, not merely an unknown codec. A pure 1 kHz
-  sine — the most compressible signal there is — comes out max-entropy, all-unique,
-  and structureless, with **0 % cross-session overlap**, i.e. a *per-session
-  keystream*. This holds for both the `main` and `zone2` server zones and for a
-  non-HDMI (FM tuner) source, so it is **Link-layer encryption, not HDCP**.
-- **Consequence:** identifying the codec is blocked on decryption. The key lives
-  in the device and the firmware is encrypted, so recovery points at hardware
-  flash extraction rather than any network-side attack.
+- **The audio payload is encrypted at the Link layer**, not by HDCP. A pure 1 kHz
+  sine comes out max-entropy and all-unique, with 0 % overlap between sessions,
+  from `main`, `zone2` and a non-HDMI (FM tuner) source alike.
+- **The encryption is solved (2026-12-16).** Each packet is
+  `120-byte MCST header ‖ seed[16] ‖ IV[16] ‖ AES-128-CBC(WavPack block)`. The key
+  is derived from the per-session seed, which is **sent in the clear**, using a
+  constant secret hard-coded in the network-module firmware. The scheme was
+  recovered from older firmware that decrypts with published keys, and verified
+  on 840/840 packets of the RX-V6A reference capture.
+- **The codec is WavPack** (lossless or hybrid-lossy, picked by link quality;
+  48 kHz, 16-bit, 1,024 frames per packet).
+- **The committed reference vector turned out to be digital silence.** It proves
+  the decryption, but a capture with the tone actually playing is still needed.
 
 Full write-up: **[`docs/protocol-notes.md`](docs/protocol-notes.md)**.
 
@@ -35,17 +40,21 @@ Full write-up: **[`docs/protocol-notes.md`](docs/protocol-notes.md)**.
 |---|---|
 | [`docs/protocol-notes.md`](docs/protocol-notes.md) | The core research: discovery, YXC control, the Link handshake, MCST framing, the encryption finding, prior art. |
 | [`reference/rx-v6a/`](reference/rx-v6a/) | Ground-truth YXC responses captured from a real RX-V6A (fw 1.77). |
-| [`reference/link-audio-1khz/`](reference/link-audio-1khz/) | Known-plaintext (1 kHz sine) **ciphertext vector** — decrypt these bytes to validate any recovered key. |
+| [`reference/link-audio-1khz/`](reference/link-audio-1khz/) | Ciphertext vector from an RX-V6A (decrypts to WavPack; the content is silence, see its README). |
 | `scripts/probe_ssdp.py` | SSDP/UPnP discovery probe. |
 | `scripts/link_probe.py` | Drive a real receiver into a Link group, answer the `0x0004` hello, capture the MCST audio. |
 | `scripts/codec_test.py` | The above plus plain-vs-encrypted analysis of the captured stream. |
 | `scripts/capture_reference.py` | Save a known-plaintext ciphertext vector for future decryption validation. |
 | `scripts/capture.sh` | `tcpdump` wrapper to record a raw pcap alongside a probe. |
+| `scripts/yamaha_fw_unpack.py` | Decrypt and unpack old-format `R0xxx` receiver firmware (keys supplied by you, from unixtract). |
+| `scripts/link_decrypt.py` | Decrypt captured MCST packets (`.jsonl` or `.pcap`) to a WavPack `.wv` stream. |
+| `scripts/mc_crypto.py` | Shared stdlib-only crypto: AES-128, the Link key derivation, secret lookup. |
 
 ## Using the scripts
 
-Pure-Python **stdlib only** — no install step. Each script drives a **real
-receiver** over YXC and restores its state on exit (your own hardware only):
+Pure-Python **stdlib only** — no install step. The capture scripts drive a **real
+receiver** over YXC and restore its state on exit (your own hardware only). The
+decryption scripts work offline:
 
 ```bash
 # 1. Confirm the receiver is discoverable
@@ -59,7 +68,17 @@ receiver** over YXC and restores its state on exit (your own hardware only):
 # 3. Save a known-plaintext ciphertext vector
 ./scripts/capture_reference.py --receiver <ip> --client-ip <this-host-ip> \
     --client-mac <this-host-mac> --seconds 20
+
+# 4. Decrypt it. First unpack firmware once, to get the Link secret (needs
+#    unixtract's keys.ukf and an R0407/R0432 firmware .bin from Yamaha):
+./scripts/yamaha_fw_unpack.py --keys keys.ukf R0407-0286.bin -o fw/R0407
+./scripts/link_decrypt.py --vx79 fw/R0407/part2_2/app/vx79 \
+    reference/link-audio-1khz/ciphertext-mcst.jsonl -o link.wv
+wvunpack link.wv          # or: ffmpeg -i link.wv link.wav
 ```
+
+No Yamaha keys or secrets are stored in this repository: the firmware keys come
+from unixtract, and the Link secret is read from firmware you download yourself.
 
 Each file's docstring documents its setup and flags.
 
